@@ -117,6 +117,7 @@ runs:
       if: steps.gate.outputs.skip != 'true'
       with:
         node-version: 22
+        package-manager-cache: false
 
     - name: Install the Yarkr CLI
       if: steps.gate.outputs.skip != 'true'
