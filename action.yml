@@ -1,0 +1,331 @@
+name: Yarkr evals
+description: Run a package's Yarkr eval suites against a baseline, comment on the PR, and gate the merge.
+author: Yarkr
+branding:
+  icon: check-square
+  color: purple
+
+inputs:
+  path:
+    description: "Package folder (skills, agents or MCP configs in their usual layout; no yarkr.yaml needed)."
+    default: "."
+  mode:
+    description: "`smoke` or `full`."
+    default: smoke
+  baseline:
+    description: "Any `--baseline` value: `registry`, `none`, `without` (package not installed, to measure uplift), `git:<ref>` or a folder. Default: `git:origin/<base_ref>` on pull requests, otherwise the registry when the package is there."
+    default: ""
+  harnesses:
+    description: "Only these harnesses (comma-separated). Default: what the suites list."
+    default: ""
+  models:
+    description: "Only these models (comma-separated)."
+    default: ""
+  suites:
+    description: "Only these suites (comma-separated)."
+    default: ""
+  asset:
+    description: "Only these assets when the folder holds several (comma-separated). Default: every asset with suites."
+    default: ""
+  budget-usd:
+    description: "Cap for the whole run, on top of each suite's budget_usd."
+    default: ""
+  concurrency:
+    description: "Trials in parallel."
+    default: "4"
+  simulated:
+    description: "Use the simulated runner (no model calls, no keys). Results are labelled as simulated."
+    default: "false"
+  inference-api-url:
+    description: "Inference gateway for every harness and judge (wins over the vendor keys). Anthropic Messages at <url>/v1/messages, OpenAI at <url>/v1."
+    default: ""
+  inference-api-token:
+    description: "Token for the inference gateway."
+    default: ""
+  anthropic-api-key:
+    description: "Claude Code and llm_judge graders, when no gateway is set."
+    default: ""
+  openai-api-key:
+    description: "Codex, and opencode with OpenAI models, when no gateway is set."
+    default: ""
+  yarkr-token:
+    description: "Yarkr API token, for a registry baseline, shared suites and `report`."
+    default: ""
+  registry:
+    description: "Yarkr registry URL."
+    default: ""
+  report:
+    description: "Upload the result to the registry (ci-attested when the job grants `id-token: write`)."
+    default: "false"
+  comment:
+    description: "Create or update one sticky comment on the pull request."
+    default: "true"
+  fail-on:
+    description: "`regression` (exit 1 or 2 fails the step), `error` (only exit 2 fails it) or `never`."
+    default: regression
+  transcripts:
+    description: "Keep transcripts in the JSON artifact and the upload."
+    default: "true"
+  cli-version:
+    description: "`yarkr` CLI version from npm, `source` to build it from the Yarkr monorepo the action lives in, or `auto` (source inside the monorepo, otherwise the latest npm release)."
+    default: auto
+  extra-args:
+    description: "More arguments for `yarkr eval run`, e.g. `--require-judges`."
+    default: ""
+  github-token:
+    description: "Token for the sticky comment."
+    default: ${{ github.token }}
+
+outputs:
+  status:
+    description: "`passed`, `failed`, `error` or `skipped`."
+    value: ${{ steps.result.outputs.status || 'skipped' }}
+  pass-rate:
+    description: "Candidate pass rate across required suites (0..1)."
+    value: ${{ steps.result.outputs.pass-rate }}
+  regressions:
+    description: "Matrix cells that regressed against the baseline."
+    value: ${{ steps.result.outputs.regressions }}
+  report-path:
+    description: "Path of the JSON report."
+    value: ${{ steps.result.outputs.report-path }}
+  run-url:
+    description: "The uploaded run on the registry (with `report`)."
+    value: ${{ steps.result.outputs.run-url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check for secrets
+      id: gate
+      shell: bash
+      env:
+        IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        SIMULATED: ${{ inputs.simulated }}
+      run: |
+        # Fork PRs get no secrets. Skip with a notice instead of failing, unless the run is simulated on purpose.
+        if [ "$IS_FORK" = "true" ] && [ "$SIMULATED" != "true" ]; then
+          echo "::notice title=Yarkr evals skipped::Pull requests from forks get no secrets, so native evals can't run. Re-run them from a branch in this repository."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+        fi
+        key=$(printf '%s' "${{ inputs.path }}" | sed 's/[^A-Za-z0-9._-]/-/g')
+        echo "key=${key:-root}" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/setup-node@v4
+      if: steps.gate.outputs.skip != 'true'
+      with:
+        node-version: 22
+
+    - name: Install the Yarkr CLI
+      if: steps.gate.outputs.skip != 'true'
+      shell: bash
+      env:
+        CLI_VERSION: ${{ inputs.cli-version }}
+      run: |
+        root="$(cd "$GITHUB_ACTION_PATH/../.." && pwd)"
+        mode="$CLI_VERSION"
+        if [ "$mode" = "auto" ]; then
+          if [ -f "$root/apps/cli/package.json" ] && [ -f "$root/pnpm-workspace.yaml" ]; then mode=source; else mode=latest; fi
+        fi
+        if [ "$mode" = "source" ]; then
+          # Inside the Yarkr monorepo (`uses: ./actions/eval`): build the CLI from this checkout.
+          cd "$root"
+          corepack enable
+          pnpm install --frozen-lockfile --filter yarkr-cli... --filter yarkr-monorepo
+          pnpm turbo run build --filter=yarkr-cli
+          echo "YARKR_CLI=node $root/apps/cli/dist/yarkr.js" >> "$GITHUB_ENV"
+        else
+          npm install -g "yarkr-cli@$mode"
+          echo "YARKR_CLI=yarkr" >> "$GITHUB_ENV"
+        fi
+
+    - name: Fetch the base branch
+      if: steps.gate.outputs.skip != 'true' && inputs.baseline == '' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        BASE: ${{ github.base_ref }}
+      run: |
+        # git:origin/<base_ref> needs the ref locally; a shallow checkout doesn't have it.
+        if ! git rev-parse --verify --quiet "refs/remotes/origin/$BASE" >/dev/null; then
+          depth=""
+          [ "$(git rev-parse --is-shallow-repository)" = "true" ] && depth="--depth=1"
+          git fetch --no-tags $depth origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+        fi
+
+    - name: Plan the run
+      id: plan
+      if: steps.gate.outputs.skip != 'true'
+      shell: bash
+      env:
+        IN_PATH: ${{ inputs.path }}
+        IN_HARNESSES: ${{ inputs.harnesses }}
+        IN_MODELS: ${{ inputs.models }}
+        IN_SUITES: ${{ inputs.suites }}
+        IN_ASSET: ${{ inputs.asset }}
+        IN_MODE: ${{ inputs.mode }}
+        SIMULATED: ${{ inputs.simulated }}
+      run: |
+        args=(eval run "$IN_PATH" --dry-run --baseline none --mode "$IN_MODE" --json "$RUNNER_TEMP/yarkr-plan.json")
+        [ -n "$IN_HARNESSES" ] && args+=(--harness "$IN_HARNESSES")
+        [ -n "$IN_MODELS" ] && args+=(--model "$IN_MODELS")
+        [ -n "$IN_SUITES" ] && args+=(--suite "$IN_SUITES")
+        [ -n "$IN_ASSET" ] && args+=(--asset "$IN_ASSET")
+        if $YARKR_CLI "${args[@]}" > /dev/null; then
+          npm_pkgs=$(node -e '
+            const p = require(process.argv[1]);
+            const map = { "claude-code": "@anthropic-ai/claude-code", codex: "@openai/codex", opencode: "opencode-ai" };
+            const set = new Set(p.runs.flatMap((r) => r.harnesses).map((h) => map[h]).filter(Boolean));
+            console.log([...set].sort().join(" "));
+          ' "$RUNNER_TEMP/yarkr-plan.json")
+        else
+          npm_pkgs=""
+        fi
+        [ "$SIMULATED" = "true" ] && npm_pkgs=""
+        echo "npm=$npm_pkgs" >> "$GITHUB_OUTPUT"
+
+    - name: Cache harness CLIs
+      if: steps.gate.outputs.skip != 'true' && steps.plan.outputs.npm != ''
+      uses: actions/cache@v4
+      with:
+        path: ~/.npm
+        key: yarkr-harness-npm-${{ runner.os }}-${{ steps.plan.outputs.npm }}
+
+    - name: Install harness CLIs
+      if: steps.gate.outputs.skip != 'true' && steps.plan.outputs.npm != ''
+      shell: bash
+      run: npm install -g ${{ steps.plan.outputs.npm }}
+
+    - name: Restore the trial cache
+      if: steps.gate.outputs.skip != 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/yarkr-cache
+        # Keyed on the suites: unchanged baselines are computed once and reused by later runs.
+        key: yarkr-evals-${{ runner.os }}-${{ steps.gate.outputs.key }}-${{ hashFiles(format('{0}/**/evals/**', inputs.path)) }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          yarkr-evals-${{ runner.os }}-${{ steps.gate.outputs.key }}-${{ hashFiles(format('{0}/**/evals/**', inputs.path)) }}-
+          yarkr-evals-${{ runner.os }}-${{ steps.gate.outputs.key }}-
+
+    - name: Run evals
+      id: run
+      if: steps.gate.outputs.skip != 'true'
+      shell: bash
+      env:
+        IN_PATH: ${{ inputs.path }}
+        IN_MODE: ${{ inputs.mode }}
+        IN_BASELINE: ${{ inputs.baseline != '' && inputs.baseline || (github.event_name == 'pull_request' && format('git:origin/{0}', github.base_ref) || '') }}
+        IN_HARNESSES: ${{ inputs.harnesses }}
+        IN_MODELS: ${{ inputs.models }}
+        IN_SUITES: ${{ inputs.suites }}
+        IN_ASSET: ${{ inputs.asset }}
+        IN_BUDGET: ${{ inputs.budget-usd }}
+        IN_CONCURRENCY: ${{ inputs.concurrency }}
+        IN_SIMULATED: ${{ inputs.simulated }}
+        IN_REPORT: ${{ inputs.report }}
+        IN_TRANSCRIPTS: ${{ inputs.transcripts }}
+        IN_EXTRA: ${{ inputs.extra-args }}
+        IN_REGISTRY: ${{ inputs.registry }}
+        IN_YARKR_TOKEN: ${{ inputs.yarkr-token }}
+        IN_INFERENCE_URL: ${{ inputs.inference-api-url }}
+        IN_INFERENCE_TOKEN: ${{ inputs.inference-api-token }}
+        IN_ANTHROPIC: ${{ inputs.anthropic-api-key }}
+        IN_OPENAI: ${{ inputs.openai-api-key }}
+      run: |
+        # Secrets reach the CLI as env vars, only when set; the CLI hands each harness only what it needs.
+        [ -n "$IN_REGISTRY" ] && export YARKR_REGISTRY="$IN_REGISTRY"
+        [ -n "$IN_YARKR_TOKEN" ] && export YARKR_TOKEN="$IN_YARKR_TOKEN"
+        [ -n "$IN_INFERENCE_URL" ] && export INFERENCE_API_URL="$IN_INFERENCE_URL"
+        [ -n "$IN_INFERENCE_TOKEN" ] && export INFERENCE_API_TOKEN="$IN_INFERENCE_TOKEN"
+        [ -n "$IN_ANTHROPIC" ] && export ANTHROPIC_API_KEY="$IN_ANTHROPIC"
+        [ -n "$IN_OPENAI" ] && export OPENAI_API_KEY="$IN_OPENAI"
+        export YARKR_CACHE_DIR="$RUNNER_TEMP/yarkr-cache"
+        out="$RUNNER_TEMP/yarkr-eval-${{ steps.gate.outputs.key }}"
+        mkdir -p "$out"
+        args=(eval run "$IN_PATH" --mode "$IN_MODE" --concurrency "$IN_CONCURRENCY" --json "$out/report.json" --markdown "$out/summary.md" --junit "$out/junit.xml")
+        [ -n "$IN_BASELINE" ] && args+=(--baseline "$IN_BASELINE")
+        [ -n "$IN_HARNESSES" ] && args+=(--harness "$IN_HARNESSES")
+        [ -n "$IN_MODELS" ] && args+=(--model "$IN_MODELS")
+        [ -n "$IN_SUITES" ] && args+=(--suite "$IN_SUITES")
+        [ -n "$IN_ASSET" ] && args+=(--asset "$IN_ASSET")
+        [ -n "$IN_BUDGET" ] && args+=(--budget-usd "$IN_BUDGET")
+        [ "$IN_SIMULATED" = "true" ] && args+=(--simulated)
+        [ "$IN_REPORT" = "true" ] && args+=(--report)
+        [ "$IN_TRANSCRIPTS" != "true" ] && args+=(--no-transcripts)
+        # shellcheck disable=SC2206
+        [ -n "$IN_EXTRA" ] && args+=($IN_EXTRA)
+        set +e
+        $YARKR_CLI "${args[@]}" 2> >(tee "$out/stderr.txt" >&2)
+        code=$?
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        echo "dir=$out" >> "$GITHUB_OUTPUT"
+        if [ ! -s "$out/summary.md" ]; then
+          { echo "## Yarkr evals: error"; echo; echo '```'; tail -n 40 "$out/stderr.txt"; echo '```'; } > "$out/summary.md"
+        fi
+
+    - name: Read the result
+      id: result
+      if: steps.gate.outputs.skip != 'true' && always() && steps.run.outputs.dir != ''
+      shell: bash
+      env:
+        OUT: ${{ steps.run.outputs.dir }}
+        CODE: ${{ steps.run.outputs.exit-code }}
+      run: |
+        if [ -s "$OUT/report.json" ]; then
+          node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1] + "/report.json", "utf8"));
+            const url = r.runs.map((x) => x.upload && x.upload.url).find(Boolean) || "";
+            const lines = [`status=${r.status}`, `pass-rate=${r.pass_rate ?? ""}`, `regressions=${r.regressions}`, `report-path=${process.argv[1]}/report.json`, `run-url=${url}`];
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join("\n") + "\n");
+          ' "$OUT"
+        else
+          { echo "status=error"; echo "regressions=0"; echo "pass-rate="; echo "report-path="; echo "run-url="; } >> "$GITHUB_OUTPUT"
+        fi
+        cat "$OUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Comment on the pull request
+      if: steps.gate.outputs.skip != 'true' && always() && inputs.comment == 'true' && github.event_name == 'pull_request' && steps.run.outputs.dir != ''
+      uses: actions/github-script@v7
+      env:
+        SUMMARY: ${{ steps.run.outputs.dir }}/summary.md
+        MARKER: "<!-- yarkr-eval:${{ inputs.path }} -->"
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require("fs");
+          const marker = process.env.MARKER;
+          const body = `${marker}\n${fs.readFileSync(process.env.SUMMARY, "utf8")}`.slice(0, 65000);
+          const { owner, repo } = context.repo;
+          const issue_number = context.payload.pull_request.number;
+          const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+          const mine = comments.find((c) => c.body && c.body.startsWith(marker));
+          try {
+            if (mine) await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          } catch (err) {
+            core.warning(`Couldn't comment on the pull request (grant pull-requests: write): ${err.message}`);
+          }
+
+    - name: Upload the report
+      if: steps.gate.outputs.skip != 'true' && always() && steps.run.outputs.dir != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: yarkr-eval-${{ steps.gate.outputs.key }}
+        path: ${{ steps.run.outputs.dir }}
+        if-no-files-found: ignore
+
+    - name: Apply fail-on
+      if: steps.gate.outputs.skip != 'true'
+      shell: bash
+      env:
+        CODE: ${{ steps.run.outputs.exit-code }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        case "$FAIL_ON:$CODE" in
+          regression:1) echo "::error title=Yarkr evals::A required suite failed its gate."; exit 1 ;;
+          regression:2|error:2) echo "::error title=Yarkr evals::The eval run didn't finish (exit 2). See the log above."; exit 1 ;;
+          *) exit 0 ;;
+        esac
